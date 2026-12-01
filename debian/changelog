@@ -6,7 +6,34 @@ wb-mqtt-dali (1.44.0) stable; urgency=medium
   * Devices that answer device search but not DALI queries are shown with
     errors again instead of being hidden
 
- -- Petr Krasnoshchekov <petr.krasnoshchekov@wirenboard.com>  Fri, 20 Nov 2026 12:47:15 +0500
+ -- Petr Krasnoshchekov <petr.krasnoshchekov@wirenboard.com>  Tue, 01 Dec 2026 12:23:03 +0500
+
+wb-mqtt-dali (1.43.4) stable; urgency=medium
+
+  * Update LICENSE: Wiren Board as the copyright holder,
+    2025 as the first publication year, use restricted to Wiren Board equipment
+  * Fill debian/copyright in the DEP-5 format
+
+ -- Ekaterina Volkova <ekaterina.volkova@wirenboard.com>  Thu, 26 Nov 2026 18:18:28 +0300
+
+wb-mqtt-dali (1.43.3) stable; urgency=medium
+
+  * If the device search fails because one device keeps answering it, the error now shows
+    that device's random address and short address.
+
+ -- Petr Krasnoshchekov <petr.krasnoshchekov@wirenboard.com>  Tue, 24 Nov 2026 18:26:30 +0500
+
+wb-mqtt-dali (1.43.2) stable; urgency=medium
+
+  * Tests only, no changes for users
+
+ -- Petr Krasnoshchekov <petr.krasnoshchekov@wirenboard.com>  Tue, 24 Nov 2026 12:02:47 +0500
+
+wb-mqtt-dali (1.43.1) stable; urgency=medium
+
+  * Tests only, no changes for users
+
+ -- Petr Krasnoshchekov <petr.krasnoshchekov@wirenboard.com>  Tue, 24 Nov 2026 11:04:49 +0500
 
 wb-mqtt-dali (1.43.0) stable; urgency=medium
 

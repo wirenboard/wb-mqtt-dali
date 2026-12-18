@@ -1,9 +1,10 @@
 import asyncio
 import json
 import logging
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import aiomqtt
+from paho.mqtt.client import topic_matches_sub
 
 from wb.mqtt_dali.wbmqtt import (
     MQTT_PUBLISH_TIMEOUT_S,
@@ -15,7 +16,6 @@ from wb.mqtt_dali.wbmqtt import (
     TranslatedTitle,
     make_mqtt_client,
     remove_topics_by_driver,
-    retain_hack,
 )
 
 from ._virtual_time import VirtualTimeTestCase
@@ -58,40 +58,53 @@ class MockMQTTClient:
     def add_message(self, topic: str, payload: bytes = b""):
         self._messages.append(aiomqtt.Message(topic, payload, 0, False, 0, None))
 
+    def stored_messages(self):
+        return list(self._messages)
+
     @property
     def messages(self):
         return MockMessageIterator(self)
 
 
 class MockMQTTDispatcher:
+    """Delivers the client's stored messages matching a new subscription and answers a publish
+    to a subscribed retain-hack topic, except the publishes counted in `unanswered_retain_hacks`."""
+
     def __init__(self, client):
         self.client = client
         self._subscriptions = {}
+        self.unanswered_retain_hacks = set()
+        self._retain_hack_count = 0
 
-    async def subscribe(self, topic, callback):
-        # pylint: disable=protected-access
-        if topic not in self._subscriptions:
-            self._subscriptions[topic] = []
-        self._subscriptions[topic].append(callback)
-        await self.client.subscribe(topic)
+    def subscribed_topics(self):
+        return set(self._subscriptions)
 
-        if "#" in topic:
-            prefix = topic.replace("/#", "")
-            for message in self.client._messages:
-                if str(message.topic).startswith(prefix):
-                    callback(message)
-        else:
-            for message in self.client._messages:
-                if str(message.topic) == topic:
-                    callback(message)
+    async def subscribe(self, topics, callback):
+        topic_list = [topics] if isinstance(topics, str) else list(topics)
+        for topic in topic_list:
+            self._subscriptions.setdefault(topic, []).append(callback)
+        await self.client.subscribe(topics if isinstance(topics, str) else topic_list)
+        self._deliver_stored(topic_list, callback)
 
-    async def unsubscribe(self, topic):
-        if topic in self._subscriptions:
-            del self._subscriptions[topic]
-        await self.client.unsubscribe(topic)
+    async def unsubscribe(self, topics, callback=None):
+        del callback
+        topic_list = [topics] if isinstance(topics, str) else list(topics)
+        for topic in topic_list:
+            self._subscriptions.pop(topic, None)
+        await self.client.unsubscribe(topics if isinstance(topics, str) else topic_list)
 
     async def publish(self, topic, payload=None, **kwargs):
         await self.client.publish(topic, payload, **kwargs)
+        if topic.startswith("/wbretainhack/") and topic in self._subscriptions:
+            self._retain_hack_count += 1
+            if self._retain_hack_count not in self.unanswered_retain_hacks:
+                for callback in list(self._subscriptions[topic]):
+                    callback(aiomqtt.Message(topic, payload.encode(), 0, False, 0, None))
+
+    def _deliver_stored(self, topics, callback):
+        for message in self.client.stored_messages():
+            if any(topic_matches_sub(topic, str(message.topic)) for topic in topics):
+                callback(message)
 
 
 class TestControlMeta:
@@ -754,80 +767,130 @@ class TestDevice(MockMqttTestCase):
         assert len(clear_calls) == 1
 
 
-class TestRetainHack(MockMqttTestCase):
-    async def test_retain_hack_success(self):
-        with patch("wb.mqtt_dali.wbmqtt.random.random", return_value=0.12345):
-            self.mock_dispatcher.client.add_message("/wbretainhack/1234500", b"2")
-
-            await retain_hack(self.mock_dispatcher)
-
-            self.mock_dispatcher.client.subscribe.assert_called()
-            self.mock_dispatcher.client.publish.assert_called()
-            self.mock_dispatcher.client.unsubscribe.assert_called()
-
-    async def test_retain_hack_timeout(self):
-        with self.assertLogs(level=logging.WARNING) as logs:
-            await retain_hack(self.mock_dispatcher, timeout=1)
-
-        assert "Retain hack timeout" in "\n".join(logs.output)
+def _own_meta(driver="wb-mqtt-dali"):
+    return json.dumps({"driver": driver}).encode()
 
 
 class TestRemoveTopicsByDriver(MockMqttTestCase):
-    async def test_remove_topics_by_driver(self):
-        with patch("wb.mqtt_dali.wbmqtt.random.random", return_value=0.99999):
-            device1_meta = json.dumps({"driver": "wb-mqtt-dali", "title": {"en": "DALI Device 1"}})
-            self.mock_dispatcher.client.add_message("/devices/dali_device_1/meta", device1_meta.encode())
-            self.mock_dispatcher.client.add_message("/devices/dali_device_1/controls/ch1", b"100")
-            self.mock_dispatcher.client.add_message(
-                "/devices/dali_device_1/controls/ch1/meta", b'{"type":"value"}'
-            )
+    def _add_device(self, name, meta, controls=("ch1",)):
+        self.mock_client.add_message(f"/devices/{name}/meta", meta)
+        for control in controls:
+            self.mock_client.add_message(f"/devices/{name}/controls/{control}", b"1")
+            self.mock_client.add_message(f"/devices/{name}/controls/{control}/meta", b'{"type":"value"}')
+        return {f"/devices/{name}/meta"} | {
+            f"/devices/{name}/controls/{control}{suffix}" for control in controls for suffix in ("", "/meta")
+        }
 
-            device2_meta = json.dumps({"driver": "wb-mqtt-dali"})
-            self.mock_dispatcher.client.add_message("/devices/dali_device_2/meta", device2_meta.encode())
-            self.mock_dispatcher.client.add_message("/devices/dali_device_2/controls/level", b"50")
+    def _cleared_topics(self):
+        cleared = []
+        for call in self.mock_client.publish.call_args_list:
+            if call.args[1] is None:
+                assert call.kwargs["retain"] is True
+                cleared.append(call.args[0])
+        return cleared
 
-            other_device_meta = json.dumps({"driver": "other-driver"})
-            self.mock_dispatcher.client.add_message("/devices/other_device/meta", other_device_meta.encode())
-            self.mock_dispatcher.client.add_message("/devices/other_device/controls/ch1", b"value")
+    def _list_calls(self, mock):
+        return [call.args[0] for call in mock.call_args_list if isinstance(call.args[0], list)]
 
-            self.mock_dispatcher.client.add_message("/wbretainhack/9999900", b"2")
+    async def test_clears_every_topic_of_own_devices_only(self):
+        """Two own devices, one of another driver and a wb-mqtt-serial one named wb-dali_42:
+        everything of the own devices is cleared, nothing of the others."""
+        own_topics = self._add_device("dali_1", _own_meta(), ("ch1", "ch2"))
+        own_topics |= self._add_device("dali_2", _own_meta())
+        self._add_device("other_device", _own_meta("other-driver"))
+        self._add_device("wb-dali_42", _own_meta("wb-modbus"))
 
-            await remove_topics_by_driver(self.mock_dispatcher, "wb-mqtt-dali", timeout=1)
+        await remove_topics_by_driver(self.mock_dispatcher, "wb-mqtt-dali")
 
-            self.mock_dispatcher.client.subscribe.assert_any_call("/devices/#")
-            self.mock_dispatcher.client.unsubscribe.assert_called()
+        cleared = self._cleared_topics()
+        assert len(cleared) == len(own_topics)
+        assert set(cleared) == own_topics
 
-            clear_calls = [c for c in self.mock_dispatcher.client.publish.call_args_list if c[0][1] is None]
+    async def test_own_devices_are_collected_in_batches_of_twenty(self):
+        """45 own devices: three batches of 20, 20 and 5, one subscribe and one unsubscribe each;
+        the topics of all three are cleared."""
+        names = [f"dali_{n}" for n in range(45)]
+        own_topics = set()
+        for name in names:
+            own_topics |= self._add_device(name, _own_meta())
 
-            cleared_topics = [c[0][0] for c in clear_calls]
+        await remove_topics_by_driver(self.mock_dispatcher, "wb-mqtt-dali")
 
-            assert "/devices/dali_device_1/meta" in cleared_topics
-            assert "/devices/dali_device_1/controls/ch1" in cleared_topics
-            assert "/devices/dali_device_1/controls/ch1/meta" in cleared_topics
-            assert "/devices/dali_device_2/meta" in cleared_topics
-            assert "/devices/dali_device_2/controls/level" in cleared_topics
+        batches = [[f"/devices/{name}/#" for name in names[start : start + 20]] for start in (0, 20, 40)]
+        assert self._list_calls(self.mock_client.subscribe) == [["/devices/+/meta"], *batches]
+        assert self._list_calls(self.mock_client.unsubscribe) == [["/devices/+/meta"], *batches]
+        assert set(self._cleared_topics()) == own_topics
 
-            assert "/devices/other_device/meta" not in cleared_topics
-            assert "/devices/other_device/controls/ch1" not in cleared_topics
+    async def test_every_collection_subscribes_the_retain_hack_first(self):
+        """In both rounds: retain hack subscribed, collected topics subscribed, hack published,
+        then both unsubscribed; the clears go out only after that."""
+        self._add_device("dali_1", _own_meta(), ())
+        calls = []
+        self.mock_client.subscribe.side_effect = lambda topic: calls.append(("subscribe", topic))
+        self.mock_client.unsubscribe.side_effect = lambda topic: calls.append(("unsubscribe", topic))
+        self.mock_client.publish.side_effect = lambda topic, payload, **kwargs: calls.append(
+            ("publish", "hack" if topic.startswith("/wbretainhack/") else topic)
+        )
 
-    async def test_remove_topics_no_matching(self):
-        with patch("wb.mqtt_dali.wbmqtt.random.random", return_value=0.11111):
-            self.mock_dispatcher.client.add_message("/devices/other_device/controls/ch1", b"value")
-            device_meta = json.dumps({"driver": "other-driver"})
-            self.mock_dispatcher.client.add_message("/devices/other_device/meta", device_meta.encode())
-            self.mock_dispatcher.client.add_message("/wbretainhack/1111100", b"2")
+        await remove_topics_by_driver(self.mock_dispatcher, "wb-mqtt-dali")
 
-            await remove_topics_by_driver(self.mock_dispatcher, "wb-mqtt-dali", timeout=1)
-
-            self.mock_dispatcher.client.subscribe.assert_called()
-            self.mock_dispatcher.client.unsubscribe.assert_called()
-
-            clear_calls = [
-                c
-                for c in self.mock_dispatcher.client.publish.call_args_list
-                if c[0][1] is None and c[0][0].startswith("/devices/")
+        hacks = [topic for call, topic in calls if call == "subscribe" and isinstance(topic, str)]
+        assert len(hacks) == 2
+        expected = []
+        for hack, collected in zip(hacks, (["/devices/+/meta"], ["/devices/dali_1/#"])):
+            expected += [
+                ("subscribe", hack),
+                ("subscribe", collected),
+                ("publish", "hack"),
+                ("unsubscribe", collected),
+                ("unsubscribe", hack),
             ]
-            assert len(clear_calls) == 0
+        expected.append(("publish", "/devices/dali_1/meta"))
+        assert calls == expected
+
+    async def test_root_meta_naming_no_driver_or_unreadable_does_not_make_a_device_own(self):
+        """Root metas without driver, with another driver, with broken JSON, non-object JSON
+        or non-UTF-8 bytes: no device is taken as own, round 2 never starts, nothing is cleared."""
+        self._add_device("no_driver", b'{"title": {"en": "x"}}')
+        self._add_device("other", _own_meta("other-driver"))
+        self._add_device("broken", b'{"driver": "wb-mqtt-dali"')
+        self._add_device("not_object", b'["wb-mqtt-dali"]')
+        self._add_device("not_utf8", b"\xff\xfe")
+
+        await remove_topics_by_driver(self.mock_dispatcher, "wb-mqtt-dali")
+
+        assert self._list_calls(self.mock_client.subscribe) == [["/devices/+/meta"]]
+        assert not self._cleared_topics()
+
+    async def test_unanswered_retain_hack_in_round_one_ends_the_cleanup(self):
+        """The retain hack of round 1 never comes back: one warning, nothing is cleared and the
+        cleanup returns normally without subscriptions left."""
+        self._add_device("dali_1", _own_meta())
+        self.mock_dispatcher.unanswered_retain_hacks = {1}
+
+        with self.assertLogs(level=logging.WARNING) as logs:
+            await remove_topics_by_driver(self.mock_dispatcher, "wb-mqtt-dali")
+
+        assert [record.getMessage() for record in logs.records] == ["Retain hack timeout"]
+        assert not self._cleared_topics()
+        assert not self.mock_dispatcher.subscribed_topics()
+
+    async def test_unanswered_retain_hack_in_a_batch_clears_it_and_ends_the_cleanup(self):
+        """45 own devices, the retain hack of the second batch never comes back: the first two
+        batches are cleared, the third is not collected, the cleanup returns normally."""
+        cleared_batches = set()
+        for n in range(45):
+            topics = self._add_device(f"dali_{n:02d}", _own_meta())
+            if n < 40:
+                cleared_batches |= topics
+        self.mock_dispatcher.unanswered_retain_hacks = {3}
+
+        with self.assertLogs(level=logging.WARNING) as logs:
+            await remove_topics_by_driver(self.mock_dispatcher, "wb-mqtt-dali")
+
+        assert [record.getMessage() for record in logs.records] == ["Retain hack timeout"]
+        assert set(self._cleared_topics()) == cleared_batches
+        assert not self.mock_dispatcher.subscribed_topics()
 
 
 class TestIntegration(MockMqttTestCase):

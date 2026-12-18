@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import Callable, Dict, Optional, Set
+from typing import Callable, Dict, List, Optional, Sequence, Set, Union
 
 import aiomqtt
 from paho.mqtt.matcher import MQTTMatcher
@@ -86,49 +86,58 @@ class MQTTDispatcher:  # pylint: disable=too-many-instance-attributes
             raise BrokerDisconnectedError(f"Broker disconnected, not publishing to {topic}")
         await self._client_publish(topic, payload, qos, False)
 
-    async def subscribe(self, topic: str, callback: MessageCallback) -> None:
-        replay: Optional[aiomqtt.Message] = None
+    async def subscribe(self, topics: Union[str, Sequence[str]], callback: MessageCallback) -> None:
+        topic_list = _as_topic_list(topics)
+        replays: List[aiomqtt.Message] = []
         async with self._lock:
-            if topic not in self._subscriptions:
+            new_topics = [topic for topic in topic_list if topic not in self._subscriptions]
+            for topic in new_topics:
                 callbacks: Set[MessageCallback] = {callback}
                 self._subscriptions[topic] = callbacks
                 self._matcher[topic] = callbacks
-                if self._connected:
-                    try:
-                        await self.client.subscribe(topic)
-                    except aiomqtt.MqttError as exc:
-                        logging.debug("Subscription to %s deferred: %s", topic, exc)
-                    except Exception:
+            if new_topics and self._connected:
+                try:
+                    await self.client.subscribe(
+                        new_topics[0] if len(new_topics) == 1 else [(topic, 0) for topic in new_topics]
+                    )
+                except aiomqtt.MqttError as exc:
+                    logging.debug("Subscription to %s deferred: %s", ", ".join(new_topics), exc)
+                except Exception:
+                    for topic in new_topics:
                         del self._subscriptions[topic]
                         del self._matcher[topic]
-                        raise
-            else:
-                self._subscriptions[topic].add(callback)
-                replay = self._retained_cache.get(topic)
-        if replay is not None:
+                    raise
+            for topic in topic_list:
+                if topic not in new_topics:
+                    self._subscriptions[topic].add(callback)
+                    replay = self._retained_cache.get(topic)
+                    if replay is not None:
+                        replays.append(replay)
+        for replay in replays:
             try:
                 callback(replay)
             except Exception as e:  # pylint: disable=broad-exception-caught
-                logging.error("Error replaying retained message for topic %s: %s", topic, e)
+                logging.error("Error replaying retained message for topic %s: %s", replay.topic, e)
 
-    async def unsubscribe(self, topic: str, callback: Optional[MessageCallback] = None) -> None:
+    async def unsubscribe(
+        self, topics: Union[str, Sequence[str]], callback: Optional[MessageCallback] = None
+    ) -> None:
+        """Topics left without callbacks go out in one UNSUBSCRIBE."""
         async with self._lock:
-            if topic not in self._subscriptions:
-                return
-
-            if callback is None:
+            emptied = []
+            for topic in _as_topic_list(topics):
+                if topic not in self._subscriptions:
+                    continue
+                if callback is not None:
+                    self._subscriptions[topic].discard(callback)
+                    if self._subscriptions[topic]:
+                        continue
                 del self._subscriptions[topic]
                 del self._matcher[topic]
                 self._retained_cache.pop(topic, None)
-                await self._unsubscribe_client(topic)
-            else:
-                self._subscriptions[topic].discard(callback)
-
-                if not self._subscriptions[topic]:
-                    del self._subscriptions[topic]
-                    del self._matcher[topic]
-                    self._retained_cache.pop(topic, None)
-                    await self._unsubscribe_client(topic)
+                emptied.append(topic)
+            if emptied:
+                await self._unsubscribe_client(emptied[0] if len(emptied) == 1 else emptied)
 
     async def clear_subscriptions(self) -> None:
         async with self._lock:
@@ -184,7 +193,7 @@ class MQTTDispatcher:  # pylint: disable=too-many-instance-attributes
             self._retained_mirror.pop(topic, None)
         self._retained_mirror[topic] = _MirroredMessage(payload, qos)
 
-    async def _unsubscribe_client(self, topic: str) -> None:
+    async def _unsubscribe_client(self, topic: Union[str, List[str]]) -> None:
         if not self._connected:
             return
         try:
@@ -215,3 +224,7 @@ def get_str_payload(message: aiomqtt.Message) -> str:
     if isinstance(message.payload, (bytes, bytearray)):
         return message.payload.decode()
     return str(message.payload)
+
+
+def _as_topic_list(topics: Union[str, Sequence[str]]) -> List[str]:
+    return [topics] if isinstance(topics, str) else list(dict.fromkeys(topics))

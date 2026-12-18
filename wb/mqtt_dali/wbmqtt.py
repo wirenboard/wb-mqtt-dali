@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 import asyncio_mqtt as aiomqtt
 
-from .mqtt_dispatcher import MQTTDispatcher
+from .mqtt_dispatcher import MessageCallback, MQTTDispatcher
 
 
 @dataclass
@@ -232,56 +232,54 @@ class Device:
         await self._mqtt_client.publish(topic, value, retain=True)
 
 
-async def retain_hack(mqtt_dispatcher: MQTTDispatcher, timeout: float = 120.0) -> None:
+async def _collect_retained(
+    mqtt_dispatcher: MQTTDispatcher, topic: str, callback: MessageCallback, timeout: float
+) -> bool:
+    """Pass the retained messages of ``topic`` to ``callback``; False if the retain hack timed out."""
     random.seed()
     retain_hack_topic = f"/wbretainhack/{random.random()*10000000:.0f}"
-
     event = asyncio.Event()
 
     def on_retain_hack(_message):
         event.set()
 
-    await mqtt_dispatcher.subscribe(retain_hack_topic, on_retain_hack)
-
-    await mqtt_dispatcher.client.publish(retain_hack_topic, "2", qos=2)
-
     try:
+        # Subscribed ahead of the collected topic, so its SUBACK is not queued behind its messages.
+        await mqtt_dispatcher.subscribe(retain_hack_topic, on_retain_hack)
+        await mqtt_dispatcher.subscribe(topic, callback)
+        await mqtt_dispatcher.client.publish(retain_hack_topic, "2", qos=2)
         await asyncio.wait_for(event.wait(), timeout)
     except asyncio.TimeoutError:
         logging.warning("Retain hack timeout")
+        return False
     finally:
-        await mqtt_dispatcher.unsubscribe(retain_hack_topic)
+        await mqtt_dispatcher.unsubscribe(topic, callback)
+        await mqtt_dispatcher.unsubscribe(retain_hack_topic, on_retain_hack)
+    return True
 
 
 async def remove_topics_by_driver(
     mqtt_dispatcher: MQTTDispatcher, driver_name: str, timeout: float = 120.0
 ) -> None:
-    all_topics = []
-    devices_to_remove = []
-    devices_pattern = "/devices/#"
+    devices_to_remove: list[str] = []
 
-    def collect_devices(message):
-        topic = str(message.topic)
-        all_topics.append(topic)
-        parts = topic.split("/")
-        if len(parts) == 4 and parts[3] == "meta" and message.payload:
-            device_name = parts[2]
-            try:
-                meta = json.loads(message.payload.decode("utf-8"))
-                if meta.get("driver") == driver_name:
-                    devices_to_remove.append(device_name)
-            except (json.JSONDecodeError, UnicodeDecodeError) as e:
-                logging.debug("Failed to parse meta for %s: %s", topic, e)
+    def collect_devices(message) -> None:
+        if not message.payload:
+            return
+        try:
+            meta = json.loads(message.payload.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            logging.debug("Failed to parse meta for %s: %s", message.topic, e)
+            return
+        if isinstance(meta, dict) and meta.get("driver") == driver_name:
+            devices_to_remove.append(str(message.topic).split("/")[2])
 
-    await mqtt_dispatcher.subscribe(devices_pattern, collect_devices)
-    await retain_hack(mqtt_dispatcher, timeout)
-    await asyncio.sleep(0.05)
-    await mqtt_dispatcher.unsubscribe(devices_pattern)
-
+    if not await _collect_retained(mqtt_dispatcher, "/devices/+/meta", collect_devices, timeout):
+        return
     if not devices_to_remove:
         logging.debug("No devices found with driver '%s'", driver_name)
         return
-
+    devices_to_remove = list(dict.fromkeys(devices_to_remove))
     logging.info(
         "Found %d device(s) with driver '%s': %s",
         len(devices_to_remove),
@@ -289,16 +287,17 @@ async def remove_topics_by_driver(
         devices_to_remove,
     )
 
-    topics_to_remove = []
-    for topic in all_topics:
-        for device_name in devices_to_remove:
-            if topic.startswith(f"/devices/{device_name}/"):
-                topics_to_remove.append(topic)
-                break
-
-    logging.info("Removing %d topics for driver '%s'", len(topics_to_remove), driver_name)
-    for topic in topics_to_remove:
-        await mqtt_dispatcher.client.publish(topic, None, retain=True)
+    removed_count = 0
+    for device in devices_to_remove:
+        messages: list = []
+        complete = await _collect_retained(mqtt_dispatcher, f"/devices/{device}/#", messages.append, timeout)
+        await asyncio.gather(
+            *(mqtt_dispatcher.client.publish(str(message.topic), None, retain=True) for message in messages)
+        )
+        removed_count += len(messages)
+        if not complete:
+            break
+    logging.info("Removed %d topics for driver '%s'", removed_count, driver_name)
 
 
 def make_mqtt_client(broker_url: str) -> aiomqtt.Client:

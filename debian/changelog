@@ -1,3 +1,10 @@
+wb-mqtt-dali (1.12.0+wb103) stable; urgency=medium
+
+  * Fixed endless service restarts at startup on a heavily loaded controller
+    with many devices in the MQTT broker
+
+ -- Petr Krasnoshchekov <petr.krasnoshchekov@wirenboard.com>  Fri, 18 Dec 2026 14:21:31 +0500
+
 wb-mqtt-dali (1.12.0+wb102) stable; urgency=medium
 
   * Disable Python checks in CI: the dev-tools repository is available only

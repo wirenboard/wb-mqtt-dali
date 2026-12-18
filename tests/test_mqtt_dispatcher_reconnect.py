@@ -92,6 +92,51 @@ class DispatcherReconnectTests(unittest.IsolatedAsyncioTestCase):
         await self.dispatcher.connection_restored()
         self.assertEqual(self.client.calls, [])
 
+    async def test_list_subscription_routes_every_topic_until_unsubscribed_as_a_list(self):
+        """Two topics subscribed and unsubscribed as lists, one packet each: a message on either
+        reaches the callback before the unsubscribe, none after."""
+        received = []
+        await self.dispatcher.subscribe(["a/1", "b/+"], received.append)
+        self.assertEqual(self.client.calls, [("subscribe", [("a/1", 0), ("b/+", 0)])])
+        await self._run_session([_message("a/1"), _message("b/2")])
+        self.assertEqual([m.topic.value for m in received], ["a/1", "b/2"])
+        await self.dispatcher.connection_restored()
+        self.client.calls.clear()
+
+        await self.dispatcher.unsubscribe(["a/1", "b/+"])
+
+        self.assertEqual(self.client.calls, [("unsubscribe", ["a/1", "b/+"])])
+        self.assertEqual(self.dispatcher.get_subscribed_topics(), set())
+        await self._run_session([_message("a/1"), _message("b/2")])
+        self.assertEqual(len(received), 2)
+
+    async def test_list_subscription_is_resubscribed_after_reconnect(self):
+        """Every topic of a list subscription is subscribed again on reconnect and still routed."""
+        received = []
+        await self.dispatcher.subscribe(["a/1", "b/2"], received.append)
+        await self._run_session([])
+        self.client.calls.clear()
+
+        await self.dispatcher.connection_restored()
+
+        self.assertEqual(self.client.calls, [("subscribe", "a/1"), ("subscribe", "b/2")])
+        await self._run_session([_message("a/1"), _message("b/2")])
+        self.assertEqual(len(received), 2)
+
+    async def test_list_subscription_only_sends_topics_new_to_the_broker(self):
+        """A topic already subscribed by another callback is left out of the packet (the one new
+        topic goes out alone) and keeps that callback when the list is unsubscribed."""
+        other, own = [], []
+        await self.dispatcher.subscribe("a/1", other.append)
+        self.client.calls.clear()
+
+        await self.dispatcher.subscribe(["a/1", "b/2"], own.append)
+        await self.dispatcher.unsubscribe(["a/1", "b/2"], own.append)
+
+        self.assertEqual(self.client.calls, [("subscribe", "b/2"), ("unsubscribe", "b/2")])
+        await self._run_session([_message("a/1"), _message("b/2")])
+        self.assertEqual((len(other), len(own)), (1, 0))
+
     async def test_unsubscribe_refused_by_the_client_still_drops_the_record(self):
         """The client refuses an unsubscribe while the link still counts as up: the caller sees no
         error and the reconnect does not subscribe the topic again."""

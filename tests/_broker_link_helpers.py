@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from typing import Dict, List, NamedTuple, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple, Union
 from unittest.mock import MagicMock
 
 import aiomqtt
@@ -46,6 +46,9 @@ class Inbox:
         return item
 
 
+Topics = Union[str, List[str], List[Tuple[str, int]]]
+
+
 class RecordingClient:
     """Records every call in order; a publish waits for `ack` when set; `fail()` makes a call raise.
     Every port/Load request is acknowledged while `auto_ack_port_load` is set."""
@@ -53,7 +56,7 @@ class RecordingClient:
     def __init__(self):
         self._client = MagicMock()
         self._client._client_id = "test-broker-link-client"
-        self.calls: List[Tuple[str, str]] = []
+        self.calls: List[Tuple[str, Topics]] = []
         self.publishes: List[Publish] = []
         self.messages = Inbox()
         self.ack: Optional[asyncio.Event] = None
@@ -63,10 +66,10 @@ class RecordingClient:
     def fail(self, call: str, topic: str, error: Optional[Exception] = None) -> None:
         self.failures[(call, topic)] = error or aiomqtt.MqttError("The client is not currently connected")
 
-    async def subscribe(self, topic: str) -> None:
+    async def subscribe(self, topic: Union[str, List[Tuple[str, int]]]) -> None:
         self._record("subscribe", topic)
 
-    async def unsubscribe(self, topic: str) -> None:
+    async def unsubscribe(self, topic: Union[str, List[str]]) -> None:
         self._record("unsubscribe", topic)
 
     async def publish(
@@ -99,8 +102,8 @@ class RecordingClient:
             await asyncio.sleep(0.01)
         raise TimeoutError(f"No publish to {topic}")
 
-    def _record(self, call: str, topic: str) -> None:
-        error = self.failures.get((call, topic))
+    def _record(self, call: str, topic: Topics) -> None:
+        error = self.failures.get((call, topic)) if isinstance(topic, str) else None
         if error is not None:
             raise error
         self.calls.append((call, topic))

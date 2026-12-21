@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from typing import Optional
@@ -45,7 +46,9 @@ class GatewayDeviceTypesTests(unittest.IsolatedAsyncioTestCase):
     async def _get_list(self, device_type: str) -> tuple[list, list]:
         dispatcher = MQTTDispatcher(SerialConfigClient(device_type))
         self.addCleanup(asyncio.create_task(dispatcher.run()).cancel)
-        config_path = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "wb-mqtt-dali.conf")
+        config_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, config_dir)
+        config_path = os.path.join(config_dir, "wb-mqtt-dali.conf")
         gateway = Gateway(
             {"gateways": [{"device_id": "wb-dali_234", "buses": [BUS]}]},
             dispatcher,

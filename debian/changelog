@@ -1,3 +1,10 @@
+wb-mqtt-dali (1.45.0) stable; urgency=medium
+
+  * The bridge serves WB-DALI gateways that use the new wb-dali-tpl1 template
+    of wb-mqtt-serial, as well as the ones on the WB-DALI template
+
+ -- Nikolay Oleinik <nikolay.oleinik@wirenboard.com>  Mon, 21 Dec 2026 18:09:29 +0700
+
 wb-mqtt-dali (1.44.1) stable; urgency=medium
 
   * Improved removal at startup of devices left in the MQTT broker after

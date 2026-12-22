@@ -738,7 +738,7 @@ class Gateway:  # pylint: disable=too-many-instance-attributes
                     if not device.get("enabled", True):
                         continue
                     device_id = device.get("id")
-                    if device.get("device_type") in ["WB-DALI", "WB-MDALI"]:
+                    if device.get("device_type") in ["WB-DALI", "WB-MDALI", "wb-dali-tpl1"]:
                         if device_id is None:
                             device_id = f"wb-dali_{device.get('slave_id', '')}"
                         device_ids.add(device_id)
